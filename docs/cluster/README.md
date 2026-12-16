@@ -12,6 +12,7 @@ starting from STBLarge commit `6608257` (2026-12-08). One document per fix or fe
 | 6 | [Fast dense prefill (`STBL_PF_FAST`)](06-fast-dense-prefill.md) | Feature | Done, measured; no quality evaluation yet |
 | 7 | [Prefill split between the head and the worker](07-split-prefill.md) | Feature | Done, measured; bitwise equal to one machine in both modes |
 | 10 | [A pre-shared key for the two links (`STBL_CLUSTER_KEY`)](10-link-key.md) | Feature | Done, tested; off by default |
+| 11 | [Remote reads: the worker reads part of the head's misses from its own drive](11-remote-reads.md) | Feature | Built; measurement on two DGX Spark in progress |
 | 9 | [What limits prefill speed on two machines](09-prefill-limits.md) | Measurements | 13 samples in four configurations, the I/O and GPU-work limits, what was tried |
 
 Every figure in these documents was measured on 2026-12-09 and 2026-12-10 on the setup described in each, with
