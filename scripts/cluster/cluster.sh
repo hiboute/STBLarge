@@ -20,7 +20,9 @@
 # resplit), PF_FAST (0: exact, the default; 2: fast dense prefill, not bit for bit), PREFILL_MAX (32768: the most prompt tokens prefilled in
 # one pass; 16384 is the engine's default), KEY_FILE (none: a file holding the links' pre-shared key, at this path on both
 # machines and readable by its owner only; the worker, the file server and the head are then started with
-# STBL_CLUSTER_KEY_FILE, and each connection between them must prove it holds the key: docs/cluster/10-link-key.md).
+# STBL_CLUSTER_KEY_FILE, and each connection between them must prove it holds the key: docs/cluster/10-link-key.md),
+# WORKER_READS (0: off; the scratch slots for remote reads when WORKER_MODEL_DIR is a full copy: docs/cluster/11-remote-reads.md),
+# READ_SHARE (0.5: the share of the misses the worker reads).
 [ -n "$CLUSTER_ENV" ] && . "$CLUSTER_ENV"
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 for v in HEAD HEAD_ADDR WORKER_ADDR HEAD_MODEL_DIR WORKER_MODEL_DIR; do [ -n "${!v}" ] || { echo "cluster.sh: set $v (see the header)"; exit 2; }; done
@@ -52,7 +54,7 @@ start)
   K=$WORK/worker_keys.json
   t0=$(date "+%Y-%m-%d %H:%M:%S")  # only this start's log lines count below
   systemd-run --user --quiet --unit=stbl-worker --description="STBLarge expert worker" -p LimitMEMLOCK=infinity \
-    $KEYENV --setenv=WORKER_NET=$NET --setenv=STBL_CACHE_HEADROOM_GIB=${WORKER_HEADROOM:-20} --setenv=STBL_PREFILL_MAX=$PREFILL_MAX --setenv=WORKER_PF_SLOTS=$PF_SLOTS $([ -f $K ] && echo --setenv=WORKER_KEYS=$K) \
+    $KEYENV --setenv=WORKER_NET=$NET --setenv=STBL_CACHE_HEADROOM_GIB=${WORKER_HEADROOM:-20} --setenv=STBL_PREFILL_MAX=$PREFILL_MAX --setenv=WORKER_PF_SLOTS=$PF_SLOTS --setenv=STBL_CLUSTER_READS=${WORKER_READS:-0} $([ -f $K ] && echo --setenv=WORKER_KEYS=$K) \
     -p WorkingDirectory=$REPO $REPO/.venv/bin/python scripts/cluster/worker.py $WORKER_MODEL_DIR $REPO/stbl/libstbl.so $WORKER_ADDR 18700 || exit 1
   for i in $(seq 180); do journalctl --user -u stbl-worker.service --no-pager --since "$t0" | grep -q "listening on" && break; systemctl --user is-active -q stbl-worker.service || break; sleep 1; done
   journalctl --user -u stbl-worker.service --no-pager --since "$t0" | grep -E "worker: [0-9]|listening|rror|worker: .*(failed|stopped)" | sed 's/^.*python\[[0-9]*\]: /  /'
@@ -61,7 +63,7 @@ start)
   head "mkdir -p $HEAD_STATE"
   [ -f $WORK/head_warm.json ] && scp -q $WORK/head_warm.json $HEAD:$(head "echo $HEAD_STATE")/head_warm.json
   head "cd $HEAD_STATE; if [ ! -f cache-manifest.json ] && [ -f head_warm.json ]; then python3 -I -c 'import json,sys; json.dump({\"model\": sys.argv[1], \"time\": 0, \"keys\": json.load(open(\"head_warm.json\"))}, open(\"cache-manifest.json\", \"w\"))' $MODEL; fi
-    systemd-run --user --quiet --unit=stbl-serve --description='STBLarge head server' -p LimitMEMLOCK=infinity $KEYENV --setenv=STBL_CLUSTER_WORKER=$WORKER_ADDR:18700 --setenv=STBL_PF_FAST=${PF_FAST:-0} --setenv=STBL_PREFILL_MAX=$PREFILL_MAX --setenv=STBL_USAGE_FILE=$HEAD_STATE/usage.bin --setenv=HF_HUB_OFFLINE=1 -p WorkingDirectory=$HEAD_REPO $HEAD_REPO/.venv/bin/stblarge serve $MODEL --host $API_HOST ${API_KEY:+--api-key $API_KEY} --port $PORT --ctx $CTX --session-budget-gib $SESSION_GIB --state-dir $HEAD_STATE" || { stop; exit 1; }
+    systemd-run --user --quiet --unit=stbl-serve --description='STBLarge head server' -p LimitMEMLOCK=infinity $KEYENV --setenv=STBL_CLUSTER_WORKER=$WORKER_ADDR:18700 --setenv=STBL_PF_FAST=${PF_FAST:-0} --setenv=STBL_PREFILL_MAX=$PREFILL_MAX --setenv=STBL_USAGE_FILE=$HEAD_STATE/usage.bin --setenv=STBL_CLUSTER_READ_SHARE=${READ_SHARE:-0.5} --setenv=HF_HUB_OFFLINE=1 -p WorkingDirectory=$HEAD_REPO $HEAD_REPO/.venv/bin/stblarge serve $MODEL --host $API_HOST ${API_KEY:+--api-key $API_KEY} --port $PORT --ctx $CTX --session-budget-gib $SESSION_GIB --state-dir $HEAD_STATE" || { stop; exit 1; }
   for i in $(seq 120); do head "curl -sf -m 3 localhost:$PORT/health >/dev/null" && break; sleep 2; done
   head "journalctl --user -u stbl-serve.service --no-pager --since '$t0' | grep -E 'expert cache|cluster:|listening|rror' | sed 's/^.*stblarge\[[0-9]*\]: /  /' | cut -c1-200"
   status ;;
