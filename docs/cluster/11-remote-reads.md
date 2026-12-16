@@ -54,4 +54,28 @@ the time its host waited for them, and its scratch hits.
 
 ## Result
 
-To be measured on two DGX Spark (GB10, 128 GB, Samsung MZALC4T0HBL1 4 TB PCIe 5.0 each) with DeepSeek-V4.1-Flash-1214.
+Two DGX Spark (GB10, 128 GB, Samsung MZALC4T0HBL1 4 TB PCIe 5.0 each, ConnectX-7 RoCE at 200 Gb/s), DeepSeek-V4.1-Flash-1214
+(the full 510 GB checkpoint on both drives), 7 samples of the suite (`c-hashtable py-lru chat en-story zh-essay
+bfcl-simple_python_0 bfcl-multiple_0`), `--tokens 1024`, `SUITE_CTX=262144`, page cache dropped on both machines before
+the run, a fresh worker for every sample, by-id split (document 4's rule without a key list; the worker takes about 4,400
+experts). Decode tokens/s:
+
+| Sample | One machine | Two, by id | Two, remote reads, 64 slots | Two, remote reads, 1,024 slots |
+|---|---|---|---|---|
+| c-hashtable | 29.39 | 39.42 | 33.03 | 39.58 |
+| py-lru | 25.51 | 34.92 | 30.59 | 34.74 |
+| en-story | 15.83 | 17.66 | 16.40 | 17.18 |
+| zh-essay | 17.31 | 19.89 | 19.00 | 19.27 |
+| chat | 19.19 | 22.65 | 21.67 | 21.97 |
+| bfcl-simple_python_0 | 24.67 | 30.05 | 31.51 | 30.68 |
+| bfcl-multiple_0 | 24.05 | 35.00 | 34.83 | 34.83 |
+| **Mean** | **22.28** | **28.51** | **26.72** | **28.32** |
+
+- Tokens identical to the one-machine run on all 7 samples in every column.
+- **Remote reads do not pay on this pair.** With 64 scratch slots the head's misses a token roughly halve (5.16 to 2.54)
+  but decode is 6% slower: the handed-over experts never enter the head's cache, so the worker reads the same
+  ones again and again (9,301 handed over on c-hashtable, where the head missed about 5,100 in all without them; 1,302
+  scratch hits; 1.7 to 1.9 ms a read). With 1,024 slots the worker keeps what it reads, but those slots come out of its
+  static share (about 3,400 experts in place of 4,400), and the result is a wash (28.32 against 28.51).
+- So the feature stays off by default (`STBL_CLUSTER_READS` unset). It may still pay where the worker has memory to spare
+  over its static share, or with a slower head drive; not measured.
