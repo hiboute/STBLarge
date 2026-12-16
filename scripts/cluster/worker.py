@@ -8,6 +8,9 @@ machine's drive (WORKER_NET_THREADS connections, default 32).
 PER_LAYER: experts of each layer to hold (default: as many as the cache has room for, less a small margin).
 Without WORKER_KEYS the share is by id: expert e of a layer when (e * 173) % experts < PER_LAYER.
 WORKER_KEYS=FILE: a JSON list of expert keys (layer << 32 | expert), most used first (scripts/cluster/split.py).
+STBL_CLUSTER_READS=N: N cache slots kept as scratch, into which the worker reads, from this machine's drive, the experts the
+head hands it that neither machine holds (remote reads, docs/cluster/11-remote-reads.md). MODEL_DIR must then be a full copy
+of the checkpoint, not a skeleton.
 """
 import ctypes
 import json
@@ -22,6 +25,14 @@ os.environ.setdefault("STBL_DSPARK", "0")              # no draft head on a work
 os.environ.setdefault("STBL_CACHE_HEADROOM_GIB", "20")   # memory left to the system on a worker
 cfg = json.load(open(os.path.join(path, "config.json")))["text_config"]
 layers, experts = cfg["num_hidden_layers"], cfg["n_routed_experts"]
+
+if int(os.environ.get("STBL_CLUSTER_READS", "0") or 0) > 0:  # remote reads read this directory's experts: a skeleton's are holes
+    for f in sorted(os.listdir(path)):
+        if f.endswith(".safetensors"):
+            with open(os.path.join(path, f), "rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                if size and os.lseek(fh.fileno(), 0, os.SEEK_HOLE) < size:
+                    sys.exit(f"worker: STBL_CLUSTER_READS wants a full copy of the checkpoint, and {f} has holes (a skeleton?)")
 
 lib = ctypes.CDLL(lib_path)
 lib.stbl_open.restype = ctypes.c_void_p
@@ -38,6 +49,7 @@ if not m:
     sys.exit("worker: load failed: " + err.value.decode())
 slots = lib.stbl_cache_free_slots(m)
 spare = 64 + int(os.environ.get("WORKER_PF_SLOTS", "260"))  # slots left free: a split prefill's buffers borrow them
+spare += max(0, int(os.environ.get("STBL_CLUSTER_READS", "0") or 0))  # and the remote reads' scratch slots (stbl_cluster_serve takes them)
 per = int(sys.argv[5]) if len(sys.argv) > 5 else min(experts, (slots - spare) // layers)
 if os.environ.get("WORKER_KEYS"):  # an explicit share (scripts/cluster/split.py), most used first: as many as the cache has room for
     keys = json.load(open(os.environ["WORKER_KEYS"]))[:slots - spare]

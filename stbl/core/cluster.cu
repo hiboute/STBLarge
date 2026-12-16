@@ -2,6 +2,10 @@
 // model.cu includes it before core/moe_sched.cu, inside the anonymous namespace.
 
 float *dalloc(size_t n);  // core/engine_util.cu
+// remote reads (the worker's scratch slots): core/expert_store.cu, core/io_uring.cu
+int take_slot(stbl_model *m);
+void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece, const NurSlot *ns);
+void read_pieces(stbl_model *m, const std::vector<Piece> &ps);
 // The worker's side of the split prefill (core/cluster_pf.cu sets it: that file is in the prefill's own namespace).
 void (*g_cl_pf_worker)(stbl_model *m, Cluster &c, const ClMsg &h, size_t len) = nullptr;
 void (*g_cl_pf_return)(stbl_model *m) = nullptr;
@@ -218,6 +222,14 @@ void cl_connect(stbl_model *m, const char *where) {
         throw std::runtime_error("cluster: the worker holds another model");
     c->owned = (int)r->aux;
     c->pf_cap = (r->seq & 1) != 0;  // the worker can take part of a prefill
+    c->rd_cap = (int)(r->seq >> 8);  // remote reads: its scratch slots (0: an older worker, or one without the whole checkpoint)
+    if (c->rd_cap) {
+        const char *sh = getenv("STBL_CLUSTER_READ_SHARE");
+        const double share = std::min(1.0, std::max(0.0, sh && sh[0] ? atof(sh) : 0.5));
+        c->rd_cut = (uint32_t)std::min(4294967295.0, share * 4294967296.0);
+        fprintf(stderr, "stbl: cluster: the worker reads %.0f%% of the misses from its own drive (%d scratch slots; STBL_CLUSTER_READ_SHARE)\n",
+                100 * share, c->rd_cap);
+    }
     c->own.assign(c->rbuf + sizeof(ClMsg), c->rbuf + sizeof(ClMsg) + bits);
     fprintf(stderr, "stbl: cluster: worker at %s holds %d of the %d routed experts (%.1f GiB); message buffers %zu KiB\n", where, c->owned,
             m->c.layers * m->c.experts, (double)c->owned * m->ec.slot_bytes / (1 << 30), c->cap >> 10);
@@ -305,6 +317,9 @@ void cl_close(stbl_model *m) {
                     "with nothing else to do), input copy wait %.1f us a call; the GPU between its own experts and the worker's rows: %.1f us a call\n",
                     (unsigned long long)c->calls, (double)c->npairs / c->calls, 1000 * c->rt_ms / c->calls, 1000 * c->spin_ms / c->calls,
                     1000 * c->stage_ms / c->calls, 1000 * c->idle_ms / c->calls);
+        if (c->rd_asked || c->rd_cap)
+            fprintf(stderr, "stbl: cluster: misses read by the worker %llu, read here %llu\n", (unsigned long long)c->rd_asked,
+                    (unsigned long long)c->rd_local);
     }
     if (c->id) rdma_disconnect(c->id);
     m->cl = nullptr;  // (the endpoint and buffers go with the process)
@@ -321,17 +336,53 @@ int cl_compute(stbl_model *m, Cluster &c, const ClMsg &h, const float *xq_host, 
     Layer &l = m->L[il];
     if (l.kind != LayerKind::kMoE) return 2;
     const ExpertOp &xo = *l.xop;
-    std::vector<int> es;                                 // the experts, in the order they first appear
+    std::vector<int> held, toread;                       // the experts, in the order they first appear: in the cache; to read
     std::unordered_map<int, std::vector<int>> by;        // expert -> its pairs (indices into the request)
     std::unordered_map<int, const uint8_t *> ptr;
+    std::vector<Piece> ps;                               // remote reads: the pieces of the experts to read
+    std::vector<int> used;                               // remote reads: the scratch entries this call reads from
     for (int q = 0; q < np; q++) {
         const int e = (int)pairs[q].e;
         if (e < 0 || e >= cf.experts || pairs[q].j >= n) return 3;
         if (!by.count(e)) {
-            auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
-            if (it == m->ec.where.end()) return 4;  // not one of this worker's experts
-            ptr[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
-            es.push_back(e);
+            const uint64_t key = (uint64_t)il << 32 | (uint32_t)e;
+            auto it = m->ec.where.find(key);
+            if (it != m->ec.where.end()) {
+                ptr[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
+                held.push_back(e);
+            } else if (auto rt = c.rd_where.find(key); rt != c.rd_where.end()) {  // remote reads: still in the scratch
+                c.rd_lru.splice(c.rd_lru.begin(), c.rd_lru, c.rd_pos[key]);
+                ptr[e] = m->ec.mem + (uint64_t)c.rd_slot[rt->second] * m->ec.slot_bytes;
+                used.push_back(rt->second);
+                c.rd_hits++;
+                held.push_back(e);
+            } else {
+                if (!c.rd_cap) return 4;  // not one of this worker's experts, and it reads none
+                // the least recently used scratch entry that this call does not read from
+                int idx = -1;
+                if ((int)c.rd_where.size() < c.rd_cap) {
+                    idx = (int)c.rd_where.size();
+                } else {
+                    for (auto lt = c.rd_lru.rbegin(); lt != c.rd_lru.rend(); ++lt) {
+                        const int cand = c.rd_where[*lt];
+                        if (std::find(used.begin(), used.end(), cand) == used.end()) {
+                            idx = cand;
+                            c.rd_pos.erase(*lt), c.rd_where.erase(*lt), c.rd_lru.erase(std::next(lt).base());
+                            break;
+                        }
+                    }
+                    if (idx < 0) return 4;  // more experts to read in one call than scratch slots
+                }
+                c.rd_lru.push_front(key);
+                c.rd_pos[key] = c.rd_lru.begin();
+                c.rd_where[key] = idx;
+                used.push_back(idx);
+                uint8_t *dst = m->ec.mem + (uint64_t)c.rd_slot[idx] * m->ec.slot_bytes;
+                ptr[e] = dst;
+                expert_pieces(m, il, e, dst, ps, 2ull << 20, nullptr);  // (the reader's 2 MiB piece, kPiece)
+                toread.push_back(e);
+                c.rd_reads++;
+            }
         }
         if (by[e].size() >= 8) return 5;
         by[e].push_back(q);
@@ -343,7 +394,8 @@ int cl_compute(stbl_model *m, Cluster &c, const ClMsg &h, const float *xq_host, 
     const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[xo.matrices - 1];
     const bool fq = (m->fuse & 2) && cf.inter % 32 == 0;
     int q = 0;  // pairs placed so far in moe_g / moe_u / moe_mid
-    for (size_t u0 = 0; u0 < es.size(); u0 += kMxBatch / 2) {
+    auto run = [&](const std::vector<int> &es) {
+      for (size_t u0 = 0; u0 < es.size(); u0 += kMxBatch / 2) {
         const int ne = (int)std::min<size_t>(kMxBatch / 2, es.size() - u0), q0 = q;
         std::vector<const void *> w(NM * ne), wd(ne);
         std::vector<int> nc(NM * ne);
@@ -376,6 +428,14 @@ int cl_compute(stbl_model *m, Cluster &c, const ClMsg &h, const float *xq_host, 
         }
         if (!fq) xo.mid_quant(m->moe_mid + (size_t)q0 * cf.inter, (q - q0) * cf.inter, m->st);
         xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, XW, cf.inter);
+      }
+    };
+    run(held);  // queued: the GPU computes the held experts while the host reads the others
+    if (!toread.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        read_pieces(m, ps);  // (each piece lands by its own copy stream; read_pieces returns once all have landed)
+        c.rd_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        run(toread);
     }
     CK(cudaMemcpyAsync(c.sbuf + sizeof(ClMsg), c.out, (size_t)np * XW * 4, cudaMemcpyDeviceToHost, m->st));
     CK(cudaEventRecord(c.ev, m->st));
@@ -396,6 +456,17 @@ void cl_serve(stbl_model *m, const char *addr, int port) {
     Cluster *c = new Cluster();
     m->cl = c;
     c->worker = true;
+    if (const char *r = getenv("STBL_CLUSTER_READS"); r && atoi(r) > 0) {  // remote reads: scratch slots from the free ones, never an expert's
+        const int want = std::min(atoi(r), 4096);
+        while ((int)c->rd_slot.size() < want) {
+            if (!m->free_slots.empty()) c->rd_slot.push_back(m->free_slots.back()), m->free_slots.pop_back();
+            else if (m->next_slot < m->ec.slots) c->rd_slot.push_back(m->next_slot++);
+            else break;
+        }
+        c->rd_cap = (int)c->rd_slot.size();
+        fprintf(stderr, "stbl: cluster worker: reads the head's misses from this machine's drive into %d scratch slots (%.1f GiB)%s\n", c->rd_cap,
+                (double)c->rd_cap * m->ec.slot_bytes / (1 << 30), c->rd_cap < want ? " (fewer than STBL_CLUSTER_READS: no more free slots)" : "");
+    }
     std::vector<uint8_t> own(((size_t)m->c.layers * m->c.experts + 7) / 8, 0);
     for (auto &kv : m->ec.where) {
         const int il = (int)(kv.first >> 32), e = (int)(uint32_t)kv.first;
@@ -444,7 +515,8 @@ void cl_serve(stbl_model *m, const char *addr, int port) {
             if (h.kind == kClHello) {
                 ClMsg *r = cl_head(*c, kClInfo);
                 r->il = m->c.layers, r->n = m->c.experts, r->npairs = m->c.topk, r->xw = m->c.xw, r->aux = (uint32_t)c->owned;
-                r->seq = g_cl_pf_worker && m->lwp && m->recipe->pf_split() ? 1 : 0;  // capabilities
+                r->seq = (g_cl_pf_worker && m->lwp && m->recipe->pf_split() ? 1 : 0) |  // capabilities: bit 0 the split prefill,
+                         (uint32_t)std::min(c->rd_cap, 0xffffff) << 8;                    // bits 8.. its scratch slots for remote reads
                 memcpy(c->sbuf + sizeof(ClMsg), own.data(), own.size());
                 cl_post_recv(*c);
                 cl_send(*c, sizeof(ClMsg) + own.size());
@@ -490,6 +562,10 @@ void cl_serve(stbl_model *m, const char *addr, int port) {
         fprintf(stderr, "stbl: cluster worker: the head left after %llu calls, %.1f us of work each (%.1f queuing the kernels, %.1f waiting for "
                 "the GPU, %.1f sending)\n", (unsigned long long)calls, calls ? 1000 * busy_ms / calls : 0.0, calls ? 1000 * prep_ms / calls : 0.0,
                 calls ? 1000 * gpu_ms / calls : 0.0, calls ? 1000 * (busy_ms - prep_ms - gpu_ms) / calls : 0.0);
+        if (c->rd_cap)
+            fprintf(stderr, "stbl: cluster worker: remote reads: %llu experts read (%.1f ms waited, %.2f ms each), %llu scratch hits\n",
+                    (unsigned long long)c->rd_reads, c->rd_ms, c->rd_reads ? c->rd_ms / c->rd_reads : 0.0, (unsigned long long)c->rd_hits);
+        c->rd_reads = c->rd_hits = 0, c->rd_ms = 0;
     } catch (const std::exception &e) {
         fprintf(stderr, "stbl: cluster worker: the head's connection failed: %s\n", e.what());
     }

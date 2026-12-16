@@ -558,6 +558,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const uint64_t miss0 = m->blk[0];  // stbl_guess_stats: this layer's misses
     std::vector<char> remote(m->cl ? U : 0, 0);  // cluster support: the worker computes this expert's pairs (core/cluster.h); sized only with a link
     bool any_remote = false;
+    int nrd = 0;  // remote reads handed to the worker in this call
     for (int u = 0; u < U; u++) {
         pfrom[u] = ps.size();
         if (m->cl && cl_owns(m, il, routed_all[u])) {
@@ -565,7 +566,16 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             m->cl->uses++;
             continue;
         }
+        // cluster support, remote reads: an expert held by neither machine and on the worker's side of the hash is read and
+        // computed there, from its own drive, while this machine reads its own misses
+        if (m->cl && m->cl->rd_cap && nrd < m->cl->rd_cap && cl_reads(m, il, routed_all[u]) &&
+            !resident(m, (uint64_t)il << 32 | (uint32_t)routed_all[u])) {
+            remote[u] = 1, any_remote = true, ew[u] = nullptr;
+            m->cl->rd_asked++, nrd++;
+            continue;
+        }
         missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u], true) != 0;
+        if (m->cl && missing[u]) m->cl->rd_local++;
     }
     // what the stall-time guess and the wave must leave out of this layer's partial sum: the experts read now, and the
     // worker's (their rows arrive at the end)

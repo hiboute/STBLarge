@@ -74,7 +74,34 @@ struct Cluster {
     std::chrono::steady_clock::time_point pf_t0;
     // worker: device buffers
     float *xq = nullptr, *out = nullptr;
+    // Remote reads (STBL_CLUSTER_READS on the worker, which then holds the whole checkpoint on its own drive): the head hands the
+    // worker part of a layer's misses (experts in neither machine's memory), which the worker reads from its drive into scratch
+    // slots and computes, so the two drives read a layer's misses at the same time.
+    int rd_cap = 0;                    // both: the worker's scratch slots (0: it reads nothing; the head never asks)
+    uint32_t rd_cut = 0;               // head: an expert not held is read by the worker when cl_rd_hash(layer, e) < rd_cut
+    uint64_t rd_asked = 0, rd_local = 0;  // head: misses handed to the worker; misses read here
+    std::vector<int> rd_slot;          // worker: the scratch slots
+    std::unordered_map<uint64_t, int> rd_where;  // worker: key -> index into rd_slot (an LRU of what the scratch holds)
+    std::list<uint64_t> rd_lru;
+    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> rd_pos;
+    uint64_t rd_reads = 0, rd_hits = 0;  // worker: experts read from the drive; scratch hits
+    double rd_ms = 0;                  // worker: host time waiting for those reads
 };
+
+// The head's rule for the misses: a fixed hash of (layer, expert), so one expert always goes to the same machine and the
+// worker's scratch LRU keeps the ones it was handed.
+inline uint32_t cl_rd_hash(int il, int e) {
+    uint64_t x = ((uint64_t)(uint32_t)il << 32 | (uint32_t)e) * 0x9E3779B97F4A7C15ull;
+    x ^= x >> 29;
+    return (uint32_t)(x >> 32);
+}
+
+// Expert e of main layer il, held by neither machine, is the worker's to read (head side only).
+inline bool cl_reads(const stbl_model *m, int il, int e) {
+    const Cluster *c = m->cl;
+    if (!c || c->worker || !c->rd_cap || !c->rd_cut || il < 0 || il >= m->c.layers || m->L[il].kind != LayerKind::kMoE) return false;
+    return cl_rd_hash(il, e) < c->rd_cut;
+}
 
 // Expert e of main layer il is the worker's (head side only).
 inline bool cl_owns(const stbl_model *m, int il, int e) {
